@@ -3,6 +3,8 @@
 # chats through the WhatsApp MCP server and answers work questions it can.
 # Meant to run from cron; setup is described in README.ru.md next to this file.
 set -euo pipefail
+# The log and the assembled prompt hold message texts and the knowledge base.
+umask 077
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_DIR="${WA_ASSISTANT_DIR:-$HOME/.config/wa-assistant}"
@@ -39,11 +41,14 @@ if ! flock -n 9; then
   exit 0
 fi
 
-system_prompt="$(cat "$HERE/prompt.md")
-
-# База знаний
-
-$(cat "$CONFIG_DIR/knowledge.md")"
+# Assembled into a file rather than passed as one argument: Linux caps a single
+# argument at 128 KiB, so a large knowledge base would stop every run.
+prompt_file="$CONFIG_DIR/system-prompt.md"
+{
+  cat "$HERE/prompt.md"
+  printf '\n# База знаний\n\n'
+  cat "$CONFIG_DIR/knowledge.md"
+} >"$prompt_file"
 
 # An empty working directory, so no project CLAUDE.md, .mcp.json or hooks apply.
 mkdir -p "$CONFIG_DIR/workdir"
@@ -52,7 +57,7 @@ cd "$CONFIG_DIR/workdir"
 {
   echo "=== $(date -Iseconds) ==="
   claude -p "Текущее время: $(date -Iseconds). Выполни один проход по инструкции." \
-    --system-prompt "$system_prompt" \
+    --system-prompt-file "$prompt_file" \
     --strict-mcp-config --mcp-config "$CONFIG_DIR/mcp.json" \
     --tools "" \
     --allowedTools "$ALLOWED_TOOLS" \
