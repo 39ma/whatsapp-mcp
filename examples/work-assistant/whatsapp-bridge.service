@@ -1,0 +1,17 @@
+# systemd user unit that keeps the WhatsApp bridge running.
+# Install: see README.ru.md in this directory.
+[Unit]
+Description=WhatsApp bridge for whatsapp-mcp
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+WorkingDirectory=%h/whatsapp-mcp/whatsapp-bridge
+ExecStart=%h/whatsapp-mcp/whatsapp-bridge/whatsapp-bridge
+# Nothing listens for webhooks in this setup.
+Environment=WEBHOOK_ENABLED=false
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target

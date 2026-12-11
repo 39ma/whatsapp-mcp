@@ -1,0 +1,14 @@
+{
+  "mcpServers": {
+    "whatsapp": {
+      "command": "uv",
+      "args": ["--directory", "/home/USER/whatsapp-mcp/whatsapp-mcp-server", "run", "main.py"],
+      "env": {
+        "WHATSAPP_ALLOWED_JIDS": "79991234567, 79997654321, 120363012345678901@g.us",
+        "WHATSAPP_SEND_PREFIX": "🤖 Ответ ИИ-ассистента:",
+        "WHATSAPP_ENABLED_TOOLS": "list_chats, list_messages, get_message_context, send_message",
+        "WHATSAPP_DRY_RUN": "true"
+      }
+    }
+  }
+}
