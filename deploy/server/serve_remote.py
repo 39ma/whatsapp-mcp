@@ -30,6 +30,11 @@ import oauth_provider  # noqa: E402
 
 provider, auth_settings, login_routes = oauth_provider.build(public_url)
 
+sys.path.insert(0, APP_DIR)
+import allowlist_tools  # noqa: E402
+
+allowlist_tools.init()  # добавленные через MCP номера — к базовому белому списку до старта main.py
+
 
 def _add_get_new_messages(server) -> None:
     """Дешёвая проверка новых сообщений для периодических проверок (Duet).
@@ -136,6 +141,7 @@ def _add_update_tools(server) -> None:
 async def _serve_with_oauth(self) -> None:
     _add_get_new_messages(self)
     _add_update_tools(self)
+    allowlist_tools.register(self)
     self.settings.auth = auth_settings
     self._auth_server_provider = provider
     self._token_verifier = ProviderTokenVerifier(provider)

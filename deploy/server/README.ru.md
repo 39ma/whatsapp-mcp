@@ -10,6 +10,7 @@
 | `.bin/uv`, `.python/`, `.go/`, `.cache/` | свои uv, Python, модули и кэш Go — системные не трогаются |
 | `deploy/` | файлы из этой папки (владелец root: их запускает root-служба обновления) |
 | `.env` | настройки, см. `env.example` |
+| `allowlist-added.json` | номера, добавленные в белый список через MCP |
 | `auth/` | OAuth: клиенты, хэши токенов, scrypt-хэш пароля |
 | `assistant/`, `update/`, `imports/`, `backups/` | автоответчик, журнал обновлений, экспорты чатов, бэкапы базы |
 
@@ -19,6 +20,10 @@
   HTTP и ставит перед `/mcp` OAuth. Добавляет инструменты `get_new_messages`
   (дешёвая проверка новых сообщений), `check_for_updates`, `apply_update`,
   `update_status`.
+- `allowlist_tools.py` — инструменты `list_allowed_chats`, `request_allowlist_add` →
+  `confirm_allowlist_add` (код подтверждения на 10 минут), `remove_from_allowlist`.
+  Номера из `.env` неизменяемы, добавленные хранятся в `/opt/whatsapp-mcp/allowlist-added.json`
+  и действуют сразу, без перезапуска.
 - `oauth_provider.py` — сервер авторизации. Регистрация клиентов разрешена только
   с redirect_uri claude.ai/claude.com, вход по паролю, блокировка после 5 ошибок.
   `oauth_provider.py set-password | revoke-all | status`.
