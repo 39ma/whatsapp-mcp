@@ -110,9 +110,10 @@ def _send_prefix() -> str:
 def _dry_run_result(action: str, **request: Any) -> dict[str, Any] | None:
     """Stand-in result for an action on WhatsApp under WHATSAPP_DRY_RUN, else None.
 
-    Called after every other check, so the request shown is exactly what would
-    have reached the bridge. A malformed value is a failure, not a send: when it
-    is unclear whether the operator meant a dry run, sending is the one wrong answer.
+    Called after every other check with every field the bridge would get, so
+    the request shown (empty fields left out) is what would have reached it.
+    A malformed value is a failure, not a send: when it is unclear whether the
+    operator meant a dry run, sending is the one wrong answer.
     """
     try:
         dry_run = access_policy.resolve_dry_run(os.getenv(access_policy.DRY_RUN_ENV))
@@ -356,8 +357,10 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> dict[str, Any]:
         sender_phone_number: The phone number to search for
     """
     allowed = _allowed_chats()
-    _checked_chat(sender_phone_number, allowed)
-    chat = whatsapp_get_direct_chat_by_contact(sender_phone_number)
+    # Look up the canonical number that was checked, not the raw input: the
+    # lookup matches the JID's user part, which "+7 999 …" would never equal.
+    contact = _checked_chat(sender_phone_number, allowed)
+    chat = whatsapp_get_direct_chat_by_contact(contact)
     # The lookup is a prefix match on the JID, so check the chat it found too.
     if chat and not access_policy.is_chat_allowed(chat.get("jid"), allowed):
         raise access_policy.chat_not_allowed(sender_phone_number)
@@ -470,6 +473,8 @@ def send_message(
         recipient=recipient,
         message=message,
         quoted_message_id=quoted_message_id,
+        quoted_sender_jid=quoted_sender_jid,
+        quoted_content=quoted_content,
         mentions=mentions,
     )
     if dry_run:
@@ -509,7 +514,14 @@ def send_reaction(
             recipient = _checked_chat(recipient, _allowed_chats())
         except (access_policy.ChatNotAllowedError, ValueError) as exc:
             return {"success": False, "message": str(exc)}
-    dry_run = _dry_run_result("send_reaction", recipient=recipient, message_id=message_id, emoji=emoji)
+    dry_run = _dry_run_result(
+        "send_reaction",
+        recipient=recipient,
+        message_id=message_id,
+        emoji=emoji,
+        from_me=from_me,
+        sender_jid=sender_jid,
+    )
     if dry_run:
         return dry_run
     success, status_message = whatsapp_send_reaction(recipient, message_id, emoji, from_me, sender_jid)
@@ -542,7 +554,13 @@ def mark_messages_read(
             chat_jid = _checked_chat(chat_jid, _allowed_chats())
         except (access_policy.ChatNotAllowedError, ValueError) as exc:
             return {"success": False, "message": str(exc)}
-    dry_run = _dry_run_result("mark_messages_read", chat_jid=chat_jid, message_ids=message_ids)
+    dry_run = _dry_run_result(
+        "mark_messages_read",
+        chat_jid=chat_jid,
+        message_ids=message_ids,
+        sender_jid=sender_jid,
+        timestamp=timestamp,
+    )
     if dry_run:
         return dry_run
     success, status_message = whatsapp_mark_messages_read(message_ids, chat_jid, sender_jid, timestamp)
@@ -783,6 +801,31 @@ def apply_enabled_tools(server: FastMCP, raw: str | None) -> frozenset[str] | No
     return enabled
 
 
+def allowlist_warnings(allowed: frozenset[str] | None) -> list[str]:
+    """Startup warnings for allowlist entries that match no chat in messages.db.
+
+    Such an entry is a contact who has not written yet or a chat the agent will
+    never see, most often a number written in national format; only the
+    operator can tell which. Nothing is reported while messages.db is unreadable.
+    """
+    if not allowed:
+        return []
+    existing = whatsapp.existing_chat_jids(access_policy.expand_lid_aliases(allowed, whatsapp.WHATSMEOW_DB_PATH))
+    if existing is None:
+        return []
+    warnings = []
+    for jid in access_policy.unmatched_allowlist_entries(allowed, whatsapp.WHATSMEOW_DB_PATH, existing):
+        if jid.endswith(f"@{access_policy.USER_SERVER}"):
+            hint = "check that the number starts with the country code"
+        else:
+            hint = "check the JID"
+        warnings.append(
+            f"Warning: {access_policy.ALLOWED_JIDS_ENV} entry {jid} matches no chat in messages.db; "
+            f"if this chat has messages, {hint}."
+        )
+    return warnings
+
+
 def describe_guardrails(
     allowed: frozenset[str] | None,
     prefix: str,
@@ -822,11 +865,6 @@ if __name__ == "__main__":
         if transport != "stdio":
             mcp.settings.host = resolve_host(os.getenv("WHATSAPP_MCP_HOST"))
             mcp.settings.port = resolve_port(os.getenv("WHATSAPP_MCP_PORT"))
-            # stdout is reserved for the protocol on stdio; log startup to stderr.
-            print(
-                f"WhatsApp MCP server listening on {mcp.settings.host}:{mcp.settings.port} via {transport}",
-                file=sys.stderr,
-            )
         # A misconfigured guardrail stops the server here instead of surfacing
         # on the agent's first tool call — or, worse, being silently ignored.
         allowed_chats = access_policy.parse_allowlist(os.getenv(access_policy.ALLOWED_JIDS_ENV))
@@ -835,6 +873,16 @@ if __name__ == "__main__":
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
 
+    # Logged once every setting has been validated, so a refused start never
+    # claims to be listening. stdout is reserved for the protocol on stdio; log
+    # startup to stderr.
+    if transport != "stdio":
+        print(
+            f"WhatsApp MCP server listening on {mcp.settings.host}:{mcp.settings.port} via {transport}",
+            file=sys.stderr,
+        )
+    for warning in allowlist_warnings(allowed_chats):
+        print(warning, file=sys.stderr)
     guardrails = describe_guardrails(allowed_chats, _send_prefix(), enabled_tools, dry_run)
     if guardrails:
         print(guardrails, file=sys.stderr)

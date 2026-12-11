@@ -236,6 +236,23 @@ def _chat_jid_filter(column: str, allowed_chat_jids: Collection[str]) -> tuple[s
     return f"{column} IN ({','.join('?' * len(jids))})", jids
 
 
+def existing_chat_jids(jids: Collection[str]) -> frozenset[str] | None:
+    """Those of `jids` that have a chat in messages.db, or None if it cannot be read."""
+    if not jids:
+        return frozenset()
+    try:
+        conn = _connect_messages_db()
+    except (FileNotFoundError, sqlite3.Error):
+        return None
+    try:
+        clause, params = _chat_jid_filter("jid", jids)
+        return frozenset(row[0] for row in conn.execute(f"SELECT jid FROM chats WHERE {clause}", params))
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+
 def _sender_aliases(value: str) -> list[str]:
     # messages.sender is written inconsistently: the same contact may appear as
     # bare phone ("13232432100"), full phone JID ("13232432100@s.whatsapp.net"),

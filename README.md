@@ -516,7 +516,11 @@ are off by default, so the server behaves exactly as before until you set them.
   `list_messages`, `get_contact_chats`, `get_last_interaction` and
   `search_contacts` return only allowlisted chats; every tool that takes a chat
   or recipient refuses anything else before calling the bridge. An entry that is
-  neither a phone number nor a chat JID stops the server at startup.
+  neither a phone number nor a chat JID stops the server at startup, and so
+  does a number that starts with 0 or runs past 15 digits (often two numbers
+  missing the comma between them). An entry with no chat in `messages.db` only
+  logs a warning, since it may be a contact who has not written yet; a number
+  in national format (`8 999…` for `+7 999…`) shows up this way.
 - **`WHATSAPP_SEND_PREFIX`** — a label put in front of every text the server
   sends, so recipients can tell an AI reply from one you typed. If the label
   does not end in whitespace it gets its own line; `\n` in the value becomes a

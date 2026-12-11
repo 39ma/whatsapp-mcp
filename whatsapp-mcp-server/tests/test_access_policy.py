@@ -11,6 +11,7 @@ import access_policy as ap
         ("79991234567", "79991234567@s.whatsapp.net"),
         ("+7 (999) 123-45-67", "79991234567@s.whatsapp.net"),
         ("  +1 202.555.0100 ", "12025550100@s.whatsapp.net"),
+        ("123456789012345", "123456789012345@s.whatsapp.net"),  # 15 digits, the E.164 maximum
         ("79991234567@s.whatsapp.net", "79991234567@s.whatsapp.net"),
         ("79991234567@S.WHATSAPP.NET", "79991234567@s.whatsapp.net"),
         ("79991234567:12@s.whatsapp.net", "79991234567@s.whatsapp.net"),
@@ -35,6 +36,10 @@ def test_normalize_jid_accepts_phone_numbers_and_chat_jids(value, expected):
         "Alice",
         "+7 999 abc",
         "+",
+        "0079991234567",  # international dialling prefix: no country code starts with 0
+        "0",
+        "1234567890123456",  # 16 digits is longer than any phone number
+        "79991234567 79997654321",  # two numbers that lost their comma
         "status@broadcast",
         "123@newsletter",
         "a@b@s.whatsapp.net",
@@ -78,6 +83,13 @@ def test_parse_allowlist_names_every_invalid_entry():
     assert "'Alice'" in message
     assert "'status@broadcast'" in message
     assert "'79991234567'" not in message
+
+
+def test_parse_allowlist_rejects_numbers_separated_only_by_spaces():
+    # Spaces are allowed inside a number, so two numbers without a comma would
+    # otherwise merge into one that matches nobody.
+    with pytest.raises(ValueError, match="'79991234567 79997654321'"):
+        ap.parse_allowlist("79991234567 79997654321")
 
 
 def _make_whatsmeow_db(path, rows):
@@ -129,6 +141,31 @@ def test_allowed_chat_jids_combines_parsing_and_expansion(tmp_path):
         "79990000001@s.whatsapp.net",
         "111111111111111@lid",
     }
+
+
+def test_unmatched_allowlist_entries_finds_entries_without_a_chat_in_either_form(tmp_path):
+    db = tmp_path / "whatsapp.db"
+    _make_whatsmeow_db(db, [("111111111111111", "79990000001")])
+    allowed = {
+        "79990000001@s.whatsapp.net",  # chat stored under its LID
+        "79990000002@s.whatsapp.net",  # chat stored under the number
+        "89990000003@s.whatsapp.net",  # national format: matches nothing
+        "120363012345678901@g.us",
+        "120363000000000009@g.us",  # no such group
+    }
+    existing = {"111111111111111@lid", "79990000002@s.whatsapp.net", "120363012345678901@g.us"}
+
+    assert ap.unmatched_allowlist_entries(allowed, str(db), existing) == [
+        "120363000000000009@g.us",
+        "89990000003@s.whatsapp.net",
+    ]
+
+
+def test_unmatched_allowlist_entries_without_lid_map_compares_literal_forms(tmp_path):
+    allowed = {"79990000001@s.whatsapp.net"}
+
+    assert ap.unmatched_allowlist_entries(allowed, None, {"111111111111111@lid"}) == ["79990000001@s.whatsapp.net"]
+    assert ap.unmatched_allowlist_entries(allowed, None, {"79990000001@s.whatsapp.net"}) == []
 
 
 def test_is_chat_allowed():

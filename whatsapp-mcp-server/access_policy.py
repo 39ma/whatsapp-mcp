@@ -19,7 +19,7 @@ applies the result, so importing this module never reads env vars or exits.
 
 import re
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from pathlib import Path
 
 ALLOWED_JIDS_ENV = "WHATSAPP_ALLOWED_JIDS"
@@ -42,6 +42,8 @@ _DIGITS = re.compile(r"[0-9]+")
 _GROUP_USER = re.compile(r"[0-9]+(-[0-9]+)?")
 _ALLOWLIST_SEPARATORS = re.compile(r"[,;\n]+")
 _TOOL_SEPARATORS = re.compile(r"[,\s]+")
+# E.164 caps a full number, country code included, at 15 digits.
+_MAX_PHONE_DIGITS = 15
 
 
 class ChatNotAllowedError(PermissionError):
@@ -57,7 +59,9 @@ def chat_not_allowed(value: str) -> ChatNotAllowedError:
 def normalize_jid(value: str | None) -> str | None:
     """Canonical chat JID for a phone number or JID, or None if it is neither.
 
-    Phone numbers may carry the usual formatting and map to their DM JID.
+    Phone numbers may carry the usual formatting and map to their DM JID. They
+    must be in international form: no country code starts with 0, and more
+    than 15 digits is several numbers that lost the separator between them.
     User JIDs drop any device/agent suffix: "123:5@s.whatsapp.net" is the same
     chat as "123@s.whatsapp.net". Broadcast lists, status and channels are not
     chats an agent should answer in, so their JIDs normalize to None.
@@ -70,7 +74,9 @@ def normalize_jid(value: str | None) -> str | None:
         if not _PHONE_CHARS.fullmatch(value):
             return None
         digits = "".join(_DIGITS.findall(value))
-        return f"{digits}@{USER_SERVER}" if digits else None
+        if not digits or digits.startswith("0") or len(digits) > _MAX_PHONE_DIGITS:
+            return None
+        return f"{digits}@{USER_SERVER}"
 
     parts = value.split("@")
     if len(parts) != 2:
@@ -114,8 +120,9 @@ def parse_allowlist(raw: str | None) -> frozenset[str] | None:
     if invalid:
         raise ValueError(
             f"Invalid {ALLOWED_JIDS_ENV} entries: {', '.join(repr(entry) for entry in invalid)}. "
-            "Use phone numbers with country code (e.g. 79991234567) or chat JIDs "
-            "ending in @s.whatsapp.net, @lid or @g.us."
+            "Use phone numbers in international format, country code first and at most "
+            "15 digits (e.g. 79991234567), or chat JIDs ending in @s.whatsapp.net, @lid "
+            "or @g.us; separate entries with commas."
         )
     return frozenset(jids)
 
@@ -163,6 +170,20 @@ def allowed_chat_jids(raw: str | None, whatsmeow_db_path: str | None) -> frozens
     if base is None:
         return None
     return expand_lid_aliases(base, whatsmeow_db_path)
+
+
+def unmatched_allowlist_entries(
+    allowed: Iterable[str], whatsmeow_db_path: str | None, existing_chats: Collection[str]
+) -> list[str]:
+    """Allowlist entries with no chat in messages.db under either DM identity.
+
+    A number in national format (89991234567 for 79991234567) is well-formed,
+    so parse_allowlist accepts it, yet it never matches a chat. Neither does a
+    contact who has not written yet. Only the operator can tell the two apart,
+    so main.py warns about these entries instead of refusing to start.
+    """
+    existing = set(existing_chats)
+    return sorted(jid for jid in allowed if existing.isdisjoint(expand_lid_aliases([jid], whatsmeow_db_path)))
 
 
 def is_chat_allowed(value: str | None, allowed: frozenset[str] | None) -> bool:
