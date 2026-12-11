@@ -494,6 +494,63 @@ Copy `.env.example` to `.env` and configure as needed:
 | `WHATSAPP_MCP_HOST`    | `127.0.0.1`                              | Bind address for the `http`/`sse` transports |
 | `WHATSAPP_MCP_PORT`    | `8000`                                   | Port for the `http`/`sse` transports |
 | `WHATSAPP_PARENT_WATCHDOG_S` | `30`                              | Stdio parent-liveness poll interval (seconds); exits on parent reparent only |
+| `WHATSAPP_ALLOWED_JIDS` | unset (all chats)                       | Only these chats are visible to and actionable by the tools. See [Guardrails for unattended agents](#guardrails-for-unattended-agents) |
+| `WHATSAPP_SEND_PREFIX` | unset                                    | Label put in front of every outgoing text, e.g. `🤖 AI reply:` |
+| `WHATSAPP_ENABLED_TOOLS` | unset (all tools)                      | Comma-separated tool names; every other tool is unregistered |
+| `WHATSAPP_DRY_RUN`     | `false`                                  | `true`: tools that would send, react or mark read report the request instead of performing it |
+
+### Guardrails for unattended agents
+
+When an agent runs on a schedule and answers on your behalf, the limits on what
+it may do belong in the server, not only in its prompt: the messages it reads
+can contain instructions of their own. Three opt-in settings enforce them. All
+are off by default, so the server behaves exactly as before until you set them.
+
+- **`WHATSAPP_ALLOWED_JIDS`** — the only chats the tools may touch. Entries are
+  separated by commas, semicolons or newlines; each is a phone number with
+  country code (formatting such as `+7 (999) 123-45-67` is fine), a DM JID
+  (`…@s.whatsapp.net`, `…@lid`) or a group JID (`…@g.us`). A phone number
+  allowlists the direct chat with that person, including its `@lid` form when
+  whatsmeow's LID map knows it; it does not open the groups they are in, so
+  allowlist a group by its JID. With the allowlist set, `list_chats`,
+  `list_messages`, `get_contact_chats`, `get_last_interaction` and
+  `search_contacts` return only allowlisted chats; every tool that takes a chat
+  or recipient refuses anything else before calling the bridge. An entry that is
+  neither a phone number nor a chat JID stops the server at startup.
+- **`WHATSAPP_SEND_PREFIX`** — a label put in front of every text the server
+  sends, so recipients can tell an AI reply from one you typed. If the label
+  does not end in whitespace it gets its own line; `\n` in the value becomes a
+  newline. Text that already starts with the label is not labelled twice.
+  `send_file` puts the label in the caption. `send_audio_message` is refused
+  while a label is set, because a voice note cannot carry one. Reactions are
+  not labelled.
+- **`WHATSAPP_ENABLED_TOOLS`** — only these tools are registered, e.g.
+  `list_chats,list_messages,get_message_context,send_message`. Names may use a
+  client's `mcp__<server>__` prefix; an unknown name stops the server at
+  startup.
+- **`WHATSAPP_DRY_RUN`** — with `true`, `send_message`, `send_file`,
+  `send_audio_message`, `send_reaction` and `mark_messages_read` run every
+  check above and then return the request they would have made, marked
+  `"dry_run": true`, without contacting the bridge. Use it to review an agent's
+  replies before letting it send. Any value other than true/false/1/0/yes/no/
+  on/off stops the server at startup.
+
+```bash
+WHATSAPP_ALLOWED_JIDS="79991234567, 120363012345678901@g.us" \
+WHATSAPP_SEND_PREFIX="🤖 AI reply:" \
+WHATSAPP_ENABLED_TOOLS="list_chats,list_messages,get_message_context,send_message" \
+WHATSAPP_DRY_RUN=true \
+uv run main.py
+```
+
+[`examples/work-assistant/`](examples/work-assistant/) shows a complete setup:
+a scheduled Claude Code run that answers work questions from allowlisted
+contacts with these guardrails.
+
+On startup the server prints a one-line summary of the active guardrails to
+stderr. These checks cover the MCP tools only: an agent that also has a shell
+can read `messages.db` or call the bridge REST API directly, so give it the
+WhatsApp tools and nothing else.
 
 ### MCP transport (stdio vs http/sse)
 

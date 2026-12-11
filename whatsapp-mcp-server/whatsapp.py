@@ -2,6 +2,7 @@ import json
 import os
 import os.path
 import sqlite3
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -227,6 +228,12 @@ def _last_message_join(chat_alias: str, msg_alias: str) -> str:
                     LIMIT 1
                 )
     """
+
+
+def _chat_jid_filter(column: str, allowed_chat_jids: Collection[str]) -> tuple[str, list[str]]:
+    """SQL condition limiting `column` to an allowlist of chat JIDs, with its params."""
+    jids = sorted(allowed_chat_jids)
+    return f"{column} IN ({','.join('?' * len(jids))})", jids
 
 
 def _sender_aliases(value: str) -> list[str]:
@@ -519,6 +526,7 @@ def list_messages(
     context_before: int = 1,
     context_after: int = 1,
     sort_by: str = "newest",
+    allowed_chat_jids: Collection[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Get messages matching the specified criteria with optional context.
 
@@ -534,6 +542,8 @@ def list_messages(
         context_before: Number of messages to include before each match (default 1)
         context_after: Number of messages to include after each match (default 1)
         sort_by: Sort order - "newest" (default) or "oldest" for chronological ordering
+        allowed_chat_jids: When set, only messages from these chats are returned,
+            context included (WHATSAPP_ALLOWED_JIDS)
 
     Returns:
         List of message dictionaries with id, timestamp, sender, content, etc.
@@ -585,6 +595,11 @@ def list_messages(
             where_clauses.append("(instr(LOWER(messages.content), LOWER(?)) > 0 OR instr(messages.content, ?) > 0)")
             params.extend([query, query])
 
+        if allowed_chat_jids is not None:
+            clause, chat_params = _chat_jid_filter("messages.chat_jid", allowed_chat_jids)
+            where_clauses.append(clause)
+            params.extend(chat_params)
+
         if where_clauses:
             query_parts.append("WHERE " + " AND ".join(where_clauses))
 
@@ -631,6 +646,11 @@ def list_messages(
                     if ctx_msg.id not in seen_ids:
                         seen_ids.add(ctx_msg.id)
                         messages_with_context.append(ctx_msg)
+
+            if allowed_chat_jids is not None:
+                # get_message_context looks a message up by ID alone; should the
+                # same ID exist in another chat, its context must not leak in.
+                messages_with_context = [msg for msg in messages_with_context if msg.chat_jid in allowed_chat_jids]
 
             return [msg_to_dict(msg) for msg in messages_with_context]
 
@@ -755,8 +775,11 @@ def list_chats(
     page: int = 0,
     include_last_message: bool = True,
     sort_by: str = "last_active",
+    allowed_chat_jids: Collection[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Get chats matching the specified criteria.
+
+    When allowed_chat_jids is set, only those chats are listed.
 
     Returns:
         List of chat dictionaries with jid, name, is_group, last_message, etc.
@@ -816,6 +839,11 @@ def list_chats(
                 "OR instr(resolved_chat_name(chats.jid, chats.name), ?) > 0 OR chats.jid LIKE ?)"
             )
             params.extend([query, query, f"%{query}%"])
+
+        if allowed_chat_jids is not None:
+            clause, chat_params = _chat_jid_filter("chats.jid", allowed_chat_jids)
+            where_clauses.append(clause)
+            params.extend(chat_params)
 
         if where_clauses:
             query_parts.append("WHERE " + " AND ".join(where_clauses))
@@ -930,13 +958,19 @@ def search_contacts(query: str) -> list[dict[str, Any]]:
     return result
 
 
-def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> list[dict[str, Any]]:
+def get_contact_chats(
+    jid: str,
+    limit: int = 20,
+    page: int = 0,
+    allowed_chat_jids: Collection[str] | None = None,
+) -> list[dict[str, Any]]:
     """Get all chats involving the contact.
 
     Args:
         jid: The contact's JID to search for
         limit: Maximum number of chats to return (default 20)
         page: Page number for pagination (default 0)
+        allowed_chat_jids: When set, only these chats are returned
     """
     try:
         conn = _connect_messages_db()
@@ -944,6 +978,9 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> list[dict[str
 
         aliases = _sender_aliases(jid)
         placeholders = ",".join("?" * len(aliases))
+        chat_clause, chat_params = "1", []
+        if allowed_chat_jids is not None:
+            chat_clause, chat_params = _chat_jid_filter("c.jid", allowed_chat_jids)
         cursor.execute(
             f"""
             SELECT DISTINCT
@@ -956,16 +993,18 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> list[dict[str
                 {_last_read_time_select(cursor, "c")}
             FROM chats c
             {_last_message_join("c", "last_msg")}
-            WHERE EXISTS (
-                SELECT 1
-                FROM messages contact_msg
-                WHERE contact_msg.chat_jid = c.jid
-                    AND contact_msg.sender IN ({placeholders})
-            ) OR c.jid = ?
+            WHERE (
+                EXISTS (
+                    SELECT 1
+                    FROM messages contact_msg
+                    WHERE contact_msg.chat_jid = c.jid
+                        AND contact_msg.sender IN ({placeholders})
+                ) OR c.jid = ?
+            ) AND {chat_clause}
             ORDER BY c.last_message_time DESC
             LIMIT ? OFFSET ?
         """,
-            (*aliases, jid, limit, page * limit),
+            (*aliases, jid, *chat_params, limit, page * limit),
         )
 
         chats = cursor.fetchall()
@@ -993,11 +1032,12 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> list[dict[str
             conn.close()
 
 
-def get_last_interaction(jid: str) -> dict[str, Any] | None:
+def get_last_interaction(jid: str, allowed_chat_jids: Collection[str] | None = None) -> dict[str, Any] | None:
     """Get most recent message involving the contact.
 
     Args:
         jid: The JID of the contact to search for
+        allowed_chat_jids: When set, only messages from these chats are considered
 
     Returns:
         Message dictionary or None if no messages found
@@ -1008,6 +1048,9 @@ def get_last_interaction(jid: str) -> dict[str, Any] | None:
 
         aliases = _sender_aliases(jid)
         placeholders = ",".join("?" * len(aliases))
+        chat_clause, chat_params = "1", []
+        if allowed_chat_jids is not None:
+            chat_clause, chat_params = _chat_jid_filter("c.jid", allowed_chat_jids)
         cursor.execute(
             f"""
             SELECT
@@ -1021,11 +1064,11 @@ def get_last_interaction(jid: str) -> dict[str, Any] | None:
                 m.media_type
             FROM messages m
             JOIN chats c ON m.chat_jid = c.jid
-            WHERE m.sender IN ({placeholders}) OR c.jid = ?
+            WHERE (m.sender IN ({placeholders}) OR c.jid = ?) AND {chat_clause}
             ORDER BY m.timestamp DESC
             LIMIT 1
         """,
-            (*aliases, jid),
+            (*aliases, jid, *chat_params),
         )
 
         msg_data = cursor.fetchone()

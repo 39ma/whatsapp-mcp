@@ -1,3 +1,4 @@
+import asyncio
 import os
 import signal
 import sys
@@ -7,8 +8,10 @@ from typing import Annotated, Any
 from mcp.server.fastmcp import FastMCP, Image
 from pydantic import Field
 
+import access_policy
 import media_preview
 import transcription
+import whatsapp
 from mcp_config import resolve_host, resolve_port, resolve_transport
 from parent_watchdog import install_stdio_parent_watchdog
 from whatsapp import (
@@ -76,6 +79,55 @@ PreviewDimension = Annotated[
 ]
 
 
+def _allowed_chats() -> frozenset[str] | None:
+    """Allowlisted chat JIDs (with LID aliases), or None when unrestricted.
+
+    Read on every call: the LID map grows as the bridge learns contacts, and a
+    malformed WHATSAPP_ALLOWED_JIDS must fail the call rather than fall back to
+    exposing every chat.
+    """
+    return access_policy.allowed_chat_jids(os.getenv(access_policy.ALLOWED_JIDS_ENV), whatsapp.WHATSMEOW_DB_PATH)
+
+
+def _checked_chat(value: str, allowed: frozenset[str] | None) -> str:
+    """Return the chat to act on, or raise ChatNotAllowedError.
+
+    With an allowlist the canonical JID is returned, so the chat that was
+    checked is exactly the chat the bridge is asked to touch.
+    """
+    if allowed is None:
+        return value
+    jid = access_policy.normalize_jid(value)
+    if jid is None or jid not in allowed:
+        raise access_policy.chat_not_allowed(value)
+    return jid
+
+
+def _send_prefix() -> str:
+    return access_policy.resolve_send_prefix(os.getenv(access_policy.SEND_PREFIX_ENV))
+
+
+def _dry_run_result(action: str, **request: Any) -> dict[str, Any] | None:
+    """Stand-in result for an action on WhatsApp under WHATSAPP_DRY_RUN, else None.
+
+    Called after every other check, so the request shown is exactly what would
+    have reached the bridge. A malformed value is a failure, not a send: when it
+    is unclear whether the operator meant a dry run, sending is the one wrong answer.
+    """
+    try:
+        dry_run = access_policy.resolve_dry_run(os.getenv(access_policy.DRY_RUN_ENV))
+    except ValueError as exc:
+        return {"success": False, "message": str(exc)}
+    if not dry_run:
+        return None
+    return {
+        "success": True,
+        "dry_run": True,
+        "message": f"Dry run ({access_policy.DRY_RUN_ENV}): {action} was not performed; nothing reached WhatsApp.",
+        "request": {key: value for key, value in request.items() if value not in (None, "", [])},
+    }
+
+
 @mcp.tool()
 def search_contacts(query: str) -> list[dict[str, Any]]:
     """Search WhatsApp contacts by name or phone number.
@@ -83,7 +135,10 @@ def search_contacts(query: str) -> list[dict[str, Any]]:
     Args:
         query: Search term to match against contact names or phone numbers
     """
+    allowed = _allowed_chats()
     contacts = whatsapp_search_contacts(query)
+    if allowed is not None:
+        contacts = [contact for contact in contacts if access_policy.is_chat_allowed(contact.get("jid"), allowed)]
     return contacts
 
 
@@ -119,6 +174,8 @@ def get_contact(
     identifier = identifier.strip()
     if not identifier:
         raise ValueError("identifier must be non-empty")
+
+    allowed = _allowed_chats()
 
     # Detect identifier type and normalize to JID.
     bare_numeric_digits: str | None = None
@@ -166,6 +223,9 @@ def get_contact(
         display_name = whatsapp_get_sender_name(jid)
         resolved = display_name not in (jid, jid_user, identifier)
 
+    if not access_policy.is_chat_allowed(jid, allowed):
+        raise access_policy.chat_not_allowed(identifier)
+
     return {
         "identifier": identifier,
         "jid": jid,
@@ -209,6 +269,9 @@ def list_messages(
         context_after: Messages to include after each match (default 1)
         sort_by: "newest" (default, most recent first) or "oldest" (chronological)
     """
+    allowed = _allowed_chats()
+    if chat_jid:
+        chat_jid = _checked_chat(chat_jid, allowed)
     # Cap limit at 500 to prevent excessive queries
     limit = max(1, min(limit, 500))
     page = max(0, page)
@@ -224,6 +287,7 @@ def list_messages(
         context_before=context_before,
         context_after=context_after,
         sort_by=sort_by,
+        allowed_chat_jids=allowed,
     )
     return messages
 
@@ -253,11 +317,17 @@ def list_chats(
         already read on the phone are not reported as unread. Numeric fallback names
         are resolved from local contacts when possible, even while the bridge is offline.
     """
+    allowed = _allowed_chats()
     # Cap limit at 200 to prevent excessive queries
     limit = max(1, min(limit, 200))
     page = max(0, page)
     chats = whatsapp_list_chats(
-        query=query, limit=limit, page=page, include_last_message=include_last_message, sort_by=sort_by
+        query=query,
+        limit=limit,
+        page=page,
+        include_last_message=include_last_message,
+        sort_by=sort_by,
+        allowed_chat_jids=allowed,
     )
     return chats
 
@@ -273,6 +343,7 @@ def get_chat(chat_jid: str, include_last_message: bool = True) -> dict[str, Any]
     Returns:
         Chat dictionary — same shape as list_chats, including last_read_time and unread.
     """
+    chat_jid = _checked_chat(chat_jid, _allowed_chats())
     chat = whatsapp_get_chat(chat_jid, include_last_message)
     return chat
 
@@ -284,7 +355,12 @@ def get_direct_chat_by_contact(sender_phone_number: str) -> dict[str, Any]:
     Args:
         sender_phone_number: The phone number to search for
     """
+    allowed = _allowed_chats()
+    _checked_chat(sender_phone_number, allowed)
     chat = whatsapp_get_direct_chat_by_contact(sender_phone_number)
+    # The lookup is a prefix match on the JID, so check the chat it found too.
+    if chat and not access_policy.is_chat_allowed(chat.get("jid"), allowed):
+        raise access_policy.chat_not_allowed(sender_phone_number)
     return chat
 
 
@@ -297,9 +373,10 @@ def get_contact_chats(jid: str, limit: int = 20, page: int = 0) -> list[dict[str
         limit: Maximum number of chats to return (default 20)
         page: Page number for pagination (default 0)
     """
+    allowed = _allowed_chats()
     limit = max(1, min(limit, 200))
     page = max(0, page)
-    chats = whatsapp_get_contact_chats(jid, limit, page)
+    chats = whatsapp_get_contact_chats(jid, limit, page, allowed_chat_jids=allowed)
     return chats
 
 
@@ -313,7 +390,7 @@ def get_last_interaction(jid: str) -> dict[str, Any]:
     Returns:
         Message dictionary with id, timestamp, sender, content, etc. or empty dict if not found.
     """
-    message = whatsapp_get_last_interaction(jid)
+    message = whatsapp_get_last_interaction(jid, allowed_chat_jids=_allowed_chats())
     return message if message else {}
 
 
@@ -326,7 +403,13 @@ def get_message_context(message_id: str, before: int = 5, after: int = 5) -> dic
         before: Number of messages to include before the target message (default 5)
         after: Number of messages to include after the target message (default 5)
     """
+    allowed = _allowed_chats()
     context = whatsapp_get_message_context(message_id, before, after)
+    # Context is drawn from the target's own chat, so checking the target covers it.
+    if not access_policy.is_chat_allowed(context.message.chat_jid, allowed):
+        raise access_policy.ChatNotAllowedError(
+            f"Message {message_id!r} is not in a chat allowed by {access_policy.ALLOWED_JIDS_ENV}."
+        )
     return {
         "message": msg_to_dict(context.message),
         "before": [msg_to_dict(message) for message in context.before],
@@ -344,6 +427,9 @@ def send_message(
     mentions: list[str] | None = None,
 ) -> dict[str, Any]:
     """Send a WhatsApp message to a person or group. For group chats use the JID.
+
+    The server may put an operator-configured label in front of the text; do
+    not add one yourself.
 
     Args:
         recipient: The recipient - either a phone number with country code but no + or other symbols,
@@ -366,6 +452,28 @@ def send_message(
     # Validate input
     if not recipient:
         return {"success": False, "message": "Recipient must be provided"}
+
+    try:
+        recipient = _checked_chat(recipient, _allowed_chats())
+    except (access_policy.ChatNotAllowedError, ValueError) as exc:
+        return {"success": False, "message": str(exc)}
+
+    prefix = _send_prefix()
+    if prefix:
+        # A label with nothing after it would go out as a message of its own.
+        if not message or not message.strip():
+            return {"success": False, "message": "Message must be provided"}
+        message = access_policy.label_message(message, prefix)
+
+    dry_run = _dry_run_result(
+        "send_message",
+        recipient=recipient,
+        message=message,
+        quoted_message_id=quoted_message_id,
+        mentions=mentions,
+    )
+    if dry_run:
+        return dry_run
 
     # Call the whatsapp_send_message function with the unified recipient parameter
     success, status_message = whatsapp_send_message(
@@ -396,6 +504,14 @@ def send_reaction(
     Returns:
         A dictionary containing success status and a status message
     """
+    if recipient:
+        try:
+            recipient = _checked_chat(recipient, _allowed_chats())
+        except (access_policy.ChatNotAllowedError, ValueError) as exc:
+            return {"success": False, "message": str(exc)}
+    dry_run = _dry_run_result("send_reaction", recipient=recipient, message_id=message_id, emoji=emoji)
+    if dry_run:
+        return dry_run
     success, status_message = whatsapp_send_reaction(recipient, message_id, emoji, from_me, sender_jid)
     return {"success": success, "message": status_message}
 
@@ -421,6 +537,14 @@ def mark_messages_read(
     Returns:
         A dictionary containing success status and a status message
     """
+    if chat_jid:
+        try:
+            chat_jid = _checked_chat(chat_jid, _allowed_chats())
+        except (access_policy.ChatNotAllowedError, ValueError) as exc:
+            return {"success": False, "message": str(exc)}
+    dry_run = _dry_run_result("mark_messages_read", chat_jid=chat_jid, message_ids=message_ids)
+    if dry_run:
+        return dry_run
     success, status_message = whatsapp_mark_messages_read(message_ids, chat_jid, sender_jid, timestamp)
     return {"success": success, "message": status_message}
 
@@ -432,6 +556,7 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> dict[str, A
     When `caption` is provided, the file and text arrive as a single
     attachment-with-caption message (one bubble in the WA UI), instead of
     needing a separate follow-up send_message call. For group chats use the JID.
+    The server may put an operator-configured label in the caption.
 
     Args:
         recipient: Either a phone number with country code (no + or symbols),
@@ -443,6 +568,20 @@ def send_file(recipient: str, media_path: str, caption: str = "") -> dict[str, A
     Returns:
         A dictionary containing success status and a status message
     """
+    if recipient:
+        try:
+            recipient = _checked_chat(recipient, _allowed_chats())
+        except (access_policy.ChatNotAllowedError, ValueError) as exc:
+            return {"success": False, "message": str(exc)}
+
+    prefix = _send_prefix()
+    if prefix:
+        # The caption is the only text an attachment carries, so it holds the label.
+        caption = access_policy.label_message(caption, prefix) if caption.strip() else prefix.strip()
+
+    dry_run = _dry_run_result("send_file", recipient=recipient, media_path=media_path, caption=caption)
+    if dry_run:
+        return dry_run
 
     # Call the whatsapp_send_file function
     success, status_message = whatsapp_send_file(recipient, media_path, caption)
@@ -461,6 +600,26 @@ def send_audio_message(recipient: str, media_path: str) -> dict[str, Any]:
     Returns:
         A dictionary containing success status and a status message
     """
+    if recipient:
+        try:
+            recipient = _checked_chat(recipient, _allowed_chats())
+        except (access_policy.ChatNotAllowedError, ValueError) as exc:
+            return {"success": False, "message": str(exc)}
+
+    if _send_prefix():
+        # Voice notes have no caption, so the label could not travel with it.
+        return {
+            "success": False,
+            "message": (
+                f"Voice messages cannot carry the {access_policy.SEND_PREFIX_ENV} label; "
+                "send a text message or a file with a caption instead."
+            ),
+        }
+
+    dry_run = _dry_run_result("send_audio_message", recipient=recipient, media_path=media_path)
+    if dry_run:
+        return dry_run
+
     success, status_message = whatsapp_audio_voice_message(recipient, media_path)
     return {"success": success, "message": status_message}
 
@@ -476,6 +635,11 @@ def download_media(message_id: str, chat_jid: str) -> dict[str, Any]:
     Returns:
         A dictionary containing success status, a status message, and the file path if successful
     """
+    try:
+        chat_jid = _checked_chat(chat_jid, _allowed_chats())
+    except (access_policy.ChatNotAllowedError, ValueError) as exc:
+        return {"success": False, "message": str(exc)}
+
     file_path = whatsapp_download_media(message_id, chat_jid)
 
     if file_path:
@@ -510,6 +674,11 @@ def view_media(
     try:
         media_preview.validate_max_dimension(max_dimension)
     except media_preview.PreviewError as exc:
+        return {"success": False, "message": str(exc)}
+
+    try:
+        chat_jid = _checked_chat(chat_jid, _allowed_chats())
+    except (access_policy.ChatNotAllowedError, ValueError) as exc:
         return {"success": False, "message": str(exc)}
 
     file_path = whatsapp_download_media(message_id, chat_jid)
@@ -547,6 +716,11 @@ def transcribe_audio(message_id: str, chat_jid: str, force: bool = False) -> dic
     Returns:
         A dictionary with success status and the transcript
     """
+    try:
+        chat_jid = _checked_chat(chat_jid, _allowed_chats())
+    except (access_policy.ChatNotAllowedError, ValueError) as exc:
+        return {"success": False, "message": str(exc)}
+
     if not force:
         existing = transcription.stored_transcript(MESSAGES_DB_PATH, message_id, chat_jid)
         if existing:
@@ -594,6 +768,40 @@ def transcribe_audio(message_id: str, chat_jid: str, force: bool = False) -> dic
     }
 
 
+def apply_enabled_tools(server: FastMCP, raw: str | None) -> frozenset[str] | None:
+    """Unregister every tool that WHATSAPP_ENABLED_TOOLS does not list.
+
+    Returns the enabled tool names, or None when the variable is unset and
+    every tool stays available. Raises ValueError for unknown tool names.
+    """
+    available = [tool.name for tool in asyncio.run(server.list_tools())]
+    enabled = access_policy.resolve_enabled_tools(raw, available)
+    if enabled is not None:
+        for name in available:
+            if name not in enabled:
+                server.remove_tool(name)
+    return enabled
+
+
+def describe_guardrails(
+    allowed: frozenset[str] | None,
+    prefix: str,
+    enabled_tools: frozenset[str] | None,
+    dry_run: bool = False,
+) -> str | None:
+    """One-line startup summary of the active guardrails, or None if none are set."""
+    if allowed is None and not prefix and enabled_tools is None and not dry_run:
+        return None
+    parts = [
+        f"{len(allowed)} allowlisted chat(s)" if allowed is not None else "all chats",
+        "send prefix on" if prefix else "send prefix off",
+        f"tools: {', '.join(sorted(enabled_tools))}" if enabled_tools is not None else "all tools",
+    ]
+    if dry_run:
+        parts.append("DRY RUN: nothing is sent")
+    return "WhatsApp MCP guardrails: " + "; ".join(parts)
+
+
 def shutdown_handler(signum, frame):
     """Handle shutdown signals gracefully to prevent zombie processes."""
     sys.exit(0)
@@ -619,8 +827,17 @@ if __name__ == "__main__":
                 f"WhatsApp MCP server listening on {mcp.settings.host}:{mcp.settings.port} via {transport}",
                 file=sys.stderr,
             )
+        # A misconfigured guardrail stops the server here instead of surfacing
+        # on the agent's first tool call — or, worse, being silently ignored.
+        allowed_chats = access_policy.parse_allowlist(os.getenv(access_policy.ALLOWED_JIDS_ENV))
+        dry_run = access_policy.resolve_dry_run(os.getenv(access_policy.DRY_RUN_ENV))
+        enabled_tools = apply_enabled_tools(mcp, os.getenv(access_policy.ENABLED_TOOLS_ENV))
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
+
+    guardrails = describe_guardrails(allowed_chats, _send_prefix(), enabled_tools, dry_run)
+    if guardrails:
+        print(guardrails, file=sys.stderr)
 
     if transport == "stdio":
         install_stdio_parent_watchdog("WHATSAPP_PARENT_WATCHDOG_S", parent_pid=parent_pid)

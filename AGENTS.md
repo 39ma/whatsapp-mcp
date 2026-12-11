@@ -95,6 +95,10 @@ For PR creation, hosted review, CI, and merge readiness, use the installed `baby
 | `WHATSAPP_AUTO_DOWNLOAD_MEDIA` | `true` | Automatically download incoming media, including webhook image bytes. `false` keeps webhook metadata/text without `mediaBase64` and leaves downloads to `/api/download` (`download_media`); delayed downloads may fail after media expires. Status messages are stored but never auto-downloaded or forwarded |
 | `FORWARD_SELF` | `true` | Whether self-sent messages are forwarded (`getEnvBool` default; set `FORWARD_SELF=false` to disable) |
 | `WHATSAPP_PARENT_WATCHDOG_S` | `30` | Stdio parent-liveness poll interval (seconds). Exits when the original parent is gone (POSIX reparent). Soft stdin EOF alone does not exit. |
+| `WHATSAPP_ALLOWED_JIDS` | unset (all chats) | Chat allowlist: phone numbers or chat JIDs. Enforced in `main.py` via `access_policy.py`; read-only queries take an `allowed_chat_jids` SQL filter. Invalid entries stop startup |
+| `WHATSAPP_SEND_PREFIX` | unset | Label prepended to outgoing text (`send_message`, `send_file` caption); `send_audio_message` is refused while set |
+| `WHATSAPP_ENABLED_TOOLS` | unset (all tools) | Comma-separated tool allowlist; other tools are unregistered at startup. Unknown names stop startup |
+| `WHATSAPP_DRY_RUN` | `false` | `true`: send/react/mark-read tools return the request they would make (`"dry_run": true`) without calling the bridge. Invalid values stop startup and fail sends closed |
 | `WHISPER_MODEL` | unset | Required model-file path for default whisper.cpp transcription |
 | `WHISPER_LANGUAGE` | `auto` | Language for whisper.cpp transcription |
 | `WHATSAPP_TRANSCRIPTION_PROVIDER` | `whisper_cpp` | `whisper_cpp` or `openai_compatible`; transcription is opt-in via the tool |
