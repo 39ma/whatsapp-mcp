@@ -1,0 +1,9 @@
+# Заявка на обновление от MCP-инструмента apply_update запускает whatsapp-mcp-update.service.
+[Unit]
+Description=Watch for whatsapp-mcp update requests
+
+[Path]
+PathExists=/opt/whatsapp-mcp/update/request.json
+
+[Install]
+WantedBy=multi-user.target

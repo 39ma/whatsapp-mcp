@@ -1,0 +1,85 @@
+# Развёртывание на сервере (Linux, systemd, без Docker)
+
+Мост и MCP-сервер работают как службы systemd. MCP доступен удалённым клиентам
+(Claude Duet, claude.ai) по HTTPS через OAuth 2.1. Всё изолировано в
+`/opt/whatsapp-mcp` от системного пользователя `whatsapp`:
+
+| Путь | Что там |
+| --- | --- |
+| `app/` | клон этого репозитория; `whatsapp-mcp-server/.venv` — Python 3.12 через uv |
+| `.bin/uv`, `.python/`, `.go/`, `.cache/` | свои uv, Python, модули и кэш Go — системные не трогаются |
+| `deploy/` | файлы из этой папки (владелец root: их запускает root-служба обновления) |
+| `.env` | настройки, см. `env.example` |
+| `auth/` | OAuth: клиенты, хэши токенов, scrypt-хэш пароля |
+| `assistant/`, `update/`, `imports/`, `backups/` | автоответчик, журнал обновлений, экспорты чатов, бэкапы базы |
+
+## Файлы
+
+- `serve_remote.py` — запускает `whatsapp-mcp-server/main.py` без изменений по
+  HTTP и ставит перед `/mcp` OAuth. Добавляет инструменты `get_new_messages`
+  (дешёвая проверка новых сообщений), `check_for_updates`, `apply_update`,
+  `update_status`.
+- `oauth_provider.py` — сервер авторизации. Регистрация клиентов разрешена только
+  с redirect_uri claude.ai/claude.com, вход по паролю, блокировка после 5 ошибок.
+  `oauth_provider.py set-password | revoke-all | status`.
+- `updater.py` — обновление из `origin` (форк) и `upstream` (оригинал): проверка
+  с пробным слиянием, применение после подтверждения через
+  `whatsapp-mcp-update.path` → `whatsapp-mcp-update.service` (root), сборка,
+  перезапуск, откат при любой ошибке. Слияния локальные, без push.
+- `import_export.py` — импорт «Экспорта чата» WhatsApp в `messages.db` вместе с
+  вложениями (мост остановлен, перед этим — бэкап базы).
+- `assistant_watch.py`, `assistant-prompt.md`, `whatsapp-assistant.{service,timer}` —
+  серверный автоответчик: проверка раз в минуту без ИИ, `claude -p` только когда
+  контакт ждёт ответа дольше `DELAY_MIN`. По умолчанию выключен.
+- `whatsapp-bridge.service`, `whatsapp-mcp.service` — основные службы.
+
+## Установка
+
+```bash
+useradd --system --home-dir /opt/whatsapp-mcp --no-create-home --shell /usr/sbin/nologin whatsapp
+install -d -o whatsapp -g whatsapp -m 750 /opt/whatsapp-mcp
+sudo -u whatsapp -H git clone https://github.com/39ma/whatsapp-mcp.git /opt/whatsapp-mcp/app
+sudo -u whatsapp -H git -C /opt/whatsapp-mcp/app remote add upstream https://github.com/verygoodplugins/whatsapp-mcp.git
+```
+
+Положите standalone-бинарник uv в `/opt/whatsapp-mcp/.bin/uv` (uv из snap не
+работает с домашней папкой вне `/home`) и поставьте `golang-1.26-go`, затем:
+
+```bash
+cd /opt/whatsapp-mcp/app/whatsapp-mcp-server && sudo -u whatsapp -H env UV_PYTHON_INSTALL_DIR=/opt/whatsapp-mcp/.python UV_CACHE_DIR=/opt/whatsapp-mcp/.cache/uv /opt/whatsapp-mcp/.bin/uv sync --frozen --no-dev --managed-python --python 3.12
+```
+
+```bash
+cd /opt/whatsapp-mcp/app/whatsapp-bridge && sudo -u whatsapp -H env PATH=/usr/lib/go-1.26/bin:/usr/bin:/bin GOTOOLCHAIN=local GOPATH=/opt/whatsapp-mcp/.go GOMODCACHE=/opt/whatsapp-mcp/.go/mod GOCACHE=/opt/whatsapp-mcp/.cache/go-build go build -trimpath -o whatsapp-bridge .
+```
+
+```bash
+install -d -o root -g root -m 755 /opt/whatsapp-mcp/deploy && install -m 644 /opt/whatsapp-mcp/app/deploy/server/* /opt/whatsapp-mcp/deploy/
+```
+
+Заполните `/opt/whatsapp-mcp/.env` по `env.example` (`chown root:whatsapp`, `chmod 640`),
+задайте пароль входа и установите службы:
+
+```bash
+cd /opt/whatsapp-mcp && app/whatsapp-mcp-server/.venv/bin/python -I deploy/oauth_provider.py set-password
+```
+
+```bash
+cp /opt/whatsapp-mcp/deploy/*.service /opt/whatsapp-mcp/deploy/*.timer /opt/whatsapp-mcp/deploy/*.path /etc/systemd/system/ && systemctl daemon-reload
+```
+
+Первый запуск моста — вручную, чтобы отсканировать QR (`./whatsapp-bridge` из
+`app/whatsapp-bridge` от пользователя `whatsapp` с переменными из `.env`). Потом:
+
+```bash
+systemctl enable --now whatsapp-bridge whatsapp-mcp whatsapp-mcp-update.path
+```
+
+Коннектор в Claude: `<WA_MCP_PUBLIC_URL>/mcp`, вход — паролем из `set-password`.
+
+## Обновление файлов deploy
+
+Файлы в `/opt/whatsapp-mcp/deploy` — копия этой папки, и они намеренно
+принадлежат root: `updater.py` выполняется от root, поэтому код, который пришёл
+слиянием, не должен исполняться автоматически. После изменения этой папки
+скопируйте файлы командой `install` выше и перезапустите `whatsapp-mcp`.

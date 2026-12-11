@@ -1,0 +1,10 @@
+# Слияние обновлений, сборка, перезапуск служб, откат при ошибке (deploy/updater.py).
+# git и сборка выполняются от пользователя whatsapp; root нужен только для systemctl restart.
+[Unit]
+Description=Apply whatsapp-mcp update
+
+[Service]
+Type=oneshot
+ExecStart=/opt/whatsapp-mcp/app/whatsapp-mcp-server/.venv/bin/python -I /opt/whatsapp-mcp/deploy/updater.py apply
+TimeoutStartSec=30min
+UMask=0077

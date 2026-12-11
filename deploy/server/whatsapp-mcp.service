@@ -1,0 +1,26 @@
+# MCP-сервер WhatsApp по HTTP для Claude Duet: 0.0.0.0:30002, /mcp за OAuth 2.1 (deploy/oauth_provider.py).
+# Python и библиотеки — только из .venv проекта (uv, Python 3.12 в /opt/whatsapp-mcp/.python).
+[Unit]
+Description=WhatsApp MCP server (HTTP, for Claude Duet)
+Wants=network-online.target
+After=network-online.target whatsapp-bridge.service
+
+[Service]
+Type=simple
+User=whatsapp
+Group=whatsapp
+WorkingDirectory=/opt/whatsapp-mcp/app/whatsapp-mcp-server
+EnvironmentFile=/opt/whatsapp-mcp/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/whatsapp-mcp/app/whatsapp-mcp-server/.venv/bin/python /opt/whatsapp-mcp/deploy/serve_remote.py
+Restart=always
+RestartSec=10
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,26 @@
+# Мост WhatsApp (Go, whatsmeow): держит связь с WhatsApp, REST API на 127.0.0.1:8080.
+# Установка: cp /opt/whatsapp-mcp/deploy/whatsapp-*.service /etc/systemd/system/
+#            systemctl daemon-reload && systemctl enable --now whatsapp-bridge whatsapp-mcp
+[Unit]
+Description=WhatsApp bridge (whatsapp-mcp)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=whatsapp
+Group=whatsapp
+WorkingDirectory=/opt/whatsapp-mcp/app/whatsapp-bridge
+EnvironmentFile=/opt/whatsapp-mcp/.env
+ExecStart=/opt/whatsapp-mcp/app/whatsapp-bridge/whatsapp-bridge
+Restart=always
+RestartSec=15
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

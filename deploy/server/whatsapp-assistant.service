@@ -1,0 +1,17 @@
+# Сторож автоответчика: одна проверка без ИИ; claude запускается, только если контакт ждёт ответа.
+[Unit]
+Description=WhatsApp assistant watch (auto-reply after silence)
+After=whatsapp-bridge.service
+
+[Service]
+Type=oneshot
+User=whatsapp
+Group=whatsapp
+Environment=TZ=Asia/Almaty
+ExecStart=/opt/whatsapp-mcp/app/whatsapp-mcp-server/.venv/bin/python -I /opt/whatsapp-mcp/deploy/assistant_watch.py
+TimeoutStartSec=900
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectHome=yes
