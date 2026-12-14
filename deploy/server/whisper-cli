@@ -1,0 +1,4 @@
+#!/bin/sh
+# Обёртка для transcription.py: whisper.cpp, собранный в /opt/whatsapp-mcp/whisper.cpp.
+# Число потоков — WHISPER_THREADS (по умолчанию 4).
+exec /opt/whatsapp-mcp/whisper.cpp/build/bin/whisper-cli -t "${WHISPER_THREADS:-4}" "$@"

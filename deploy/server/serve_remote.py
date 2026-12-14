@@ -131,6 +131,28 @@ def _add_documents(server, meta) -> None:
     documents.register(server, meta, whatsapp, media_preview, chat_meta.looks_like_injection)
 
 
+def _offload_blocking(server) -> None:
+    """Долгие синхронные инструменты (whisper, ffmpeg, скачивание) — в отдельный поток.
+
+    FastMCP вызывает синхронную функцию прямо в цикле событий, и пока идёт
+    расшифровка голосового, сервер не отвечает на остальные запросы.
+    """
+    import functools
+
+    import anyio
+
+    for name in ("transcribe_audio", "view_media", "download_media"):
+        tool = server._tool_manager.get_tool(name)
+        if tool is None or tool.is_async:
+            continue
+
+        async def in_thread(*args, _sync=tool.fn, **kwargs):
+            return await anyio.to_thread.run_sync(functools.partial(_sync, *args, **kwargs))
+
+        tool.fn = in_thread
+        tool.is_async = True
+
+
 def _add_get_new_messages(server, meta) -> None:
     """Дешёвая проверка новых сообщений для периодических проверок (Duet).
 
@@ -288,6 +310,7 @@ async def _serve_with_oauth(self) -> None:
     self._mcp_server.instructions = SECURITY_INSTRUCTIONS
     meta = _chat_meta(self)
     _add_documents(self, meta)
+    _offload_blocking(self)
     _add_get_new_messages(self, meta)
     _add_update_tools(self)
     self.settings.auth = auth_settings

@@ -65,6 +65,8 @@
 - `assistant_watch.py`, `assistant-prompt.md`, `whatsapp-assistant.{service,timer}` —
   серверный автоответчик: проверка раз в минуту без ИИ, `claude -p` только когда
   контакт ждёт ответа дольше `DELAY_MIN`. По умолчанию выключен.
+- `whisper-cli` — обёртка для `.bin`: запускает собранный whisper.cpp с
+  `-t $WHISPER_THREADS` (по умолчанию 4).
 - `whatsapp-bridge.service`, `whatsapp-mcp.service` — основные службы.
 
 ## Установка
@@ -83,7 +85,35 @@ fonts-dejavu`. ffmpeg (превью больших фото, HEIC и кадр и
 голосовых) — статический бинарник в `/opt/whatsapp-mcp/.bin/ffmpeg`, например из
 колеса `imageio-ffmpeg` (`uv pip install --target <tmp> imageio-ffmpeg`, файл
 `imageio_ffmpeg/binaries/ffmpeg-linux-*`); `whatsapp-mcp.service` добавляет
-`.bin` в PATH, в систему ничего не ставится. Затем:
+`.bin` в PATH, в систему ничего не ставится.
+
+Расшифровка голосовых (`transcribe_audio`) — whisper.cpp, тоже без системных пакетов
+(cmake берётся из uv):
+
+```bash
+sudo -u whatsapp -H git clone --depth 1 --branch v1.9.6 https://github.com/ggml-org/whisper.cpp.git /opt/whatsapp-mcp/whisper.cpp
+```
+
+```bash
+cd /opt/whatsapp-mcp/whisper.cpp && sudo -u whatsapp -H sh -c '/opt/whatsapp-mcp/.bin/uv tool run --from cmake cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=ON -DBUILD_SHARED_LIBS=OFF -DWHISPER_SDL2=OFF && /opt/whatsapp-mcp/.bin/uv tool run --from cmake cmake --build build -j --target whisper-cli'
+```
+
+```bash
+install -d -o whatsapp -g whatsapp -m 750 /opt/whatsapp-mcp/models && sudo -u whatsapp -H curl -fL -o /opt/whatsapp-mcp/models/ggml-large-v3-turbo-q8_0.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q8_0.bin
+```
+
+```bash
+install -o root -g root -m 755 /opt/whatsapp-mcp/deploy/whisper-cli /opt/whatsapp-mcp/.bin/whisper-cli
+```
+
+и `WHISPER_MODEL` / `WHISPER_LANGUAGE` в `.env` (см. `env.example`). large-v3-turbo q8_0
+выбрана по замеру на русских голосовых: тот же текст, что у f16, и быстрее всех;
+полная large-v3 на CPU медленнее и в одном голосовом пропустила часть текста.
+На 4-ядерном ноутбуке — около 13 с на каждые 30 с аудио плюс ~12 с на определение
+языка (`WHISPER_LANGUAGE=auto`). Долгие инструменты (`transcribe_audio`, `view_media`,
+`download_media`) выполняются в отдельном потоке и не блокируют сервер.
+
+Затем:
 
 ```bash
 cd /opt/whatsapp-mcp/app/whatsapp-mcp-server && sudo -u whatsapp -H env UV_PYTHON_INSTALL_DIR=/opt/whatsapp-mcp/.python UV_CACHE_DIR=/opt/whatsapp-mcp/.cache/uv /opt/whatsapp-mcp/.bin/uv sync --frozen --no-dev --managed-python --python 3.12
