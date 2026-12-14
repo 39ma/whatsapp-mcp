@@ -79,7 +79,11 @@ sudo -u whatsapp -H git -C /opt/whatsapp-mcp/app remote add upstream https://git
 Положите standalone-бинарник uv в `/opt/whatsapp-mcp/.bin/uv` (uv из snap не
 работает с домашней папкой вне `/home`) и поставьте `golang-1.26-go`, а для
 документов — `poppler-utils libreoffice-writer libreoffice-calc libreoffice-impress
-fonts-dejavu`. Затем:
+fonts-dejavu`. ffmpeg (превью больших фото, HEIC и кадр из видео, конвертация
+голосовых) — статический бинарник в `/opt/whatsapp-mcp/.bin/ffmpeg`, например из
+колеса `imageio-ffmpeg` (`uv pip install --target <tmp> imageio-ffmpeg`, файл
+`imageio_ffmpeg/binaries/ffmpeg-linux-*`); `whatsapp-mcp.service` добавляет
+`.bin` в PATH, в систему ничего не ставится. Затем:
 
 ```bash
 cd /opt/whatsapp-mcp/app/whatsapp-mcp-server && sudo -u whatsapp -H env UV_PYTHON_INSTALL_DIR=/opt/whatsapp-mcp/.python UV_CACHE_DIR=/opt/whatsapp-mcp/.cache/uv /opt/whatsapp-mcp/.bin/uv sync --frozen --no-dev --managed-python --python 3.12
