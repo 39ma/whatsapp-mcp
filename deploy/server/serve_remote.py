@@ -2,7 +2,8 @@
 
 Запускает whatsapp-mcp-server/main.py без изменений: все его ограничения
 (WHATSAPP_ALLOWED_JIDS, WHATSAPP_ENABLED_TOOLS, WHATSAPP_SEND_PREFIX,
-WHATSAPP_DRY_RUN) работают как обычно. Перед /mcp стоит OAuth: регистрация
+WHATSAPP_DRY_RUN) работают как обычно. Сверху — список игнора и категории
+чатов (chat_meta.py), сводка новых сообщений, обновления кода. Перед /mcp стоит OAuth: регистрация
 клиента разрешена только с redirect_uri Claude, вход — по паролю владельца
 (см. oauth_provider.py).
 
@@ -30,16 +31,52 @@ import oauth_provider  # noqa: E402
 
 provider, auth_settings, login_routes = oauth_provider.build(public_url)
 
+import chat_meta  # noqa: E402
+
 sys.path.insert(0, APP_DIR)
-import allowlist_tools  # noqa: E402
-
-allowlist_tools.init()  # добавленные через MCP номера — к базовому белому списку до старта main.py
 
 
-def _add_get_new_messages(server) -> None:
+def _chat_meta(server):
+    """Список игнора и категории (chat_meta.py) + их учёт в list_chats."""
+    import access_policy
+    import whatsapp
+
+    meta = chat_meta.register(server, whatsapp.MESSAGES_DB_PATH, whatsapp.WHATSMEOW_DB_PATH, access_policy)
+
+    tool = server._tool_manager.get_tool("list_chats")
+    if tool is not None:
+        original = tool.fn
+
+        def list_chats_marked(*args, **kwargs):
+            chats = original(*args, **kwargs)
+            data = chat_meta.load()
+            ignored = meta.ignored_set(data)
+            cats = meta.category_of(data)
+            searching = bool(kwargs.get("query"))
+            out = []
+            for chat in chats:
+                is_ignored = chat.get("jid") in ignored
+                if is_ignored and not searching:
+                    continue
+                chat["category"] = cats.get(chat.get("jid"))
+                if is_ignored:
+                    chat["ignored"] = True
+                out.append(chat)
+            return out
+
+        tool.fn = list_chats_marked
+        tool.description += (
+            "\n\nEach chat also has `category` (see list_categories). Chats on the ignore list "
+            "(list_ignored_chats) are left out unless `query` is given, so a page may hold "
+            "fewer than `limit` chats."
+        )
+    return meta
+
+
+def _add_get_new_messages(server, meta) -> None:
     """Дешёвая проверка новых сообщений для периодических проверок (Duet).
 
-    Работает поверх list_messages, поэтому белый список действует как обычно.
+    Сообщения берутся через list_messages, поэтому ограничения main.py действуют.
     Если list_messages выключен через WHATSAPP_ENABLED_TOOLS, инструмент не появится.
     """
     from datetime import datetime
@@ -49,21 +86,45 @@ def _add_get_new_messages(server) -> None:
         return
     list_messages = base.fn
 
-    def get_new_messages(chat_jid: str, since: str, limit: int = 30) -> dict:
-        """Cheap check for new messages in one chat since a moment in time.
+    def _short(m: dict, size: int) -> dict:
+        return {
+            "id": m.get("id"),
+            "time": m.get("timestamp"),
+            "from_me": bool(m.get("is_from_me")),
+            "sender": m.get("sender_display"),
+            "text": (m.get("content") or "")[:size],
+            "media_type": m.get("media_type"),
+        }
 
-        Use this for periodic checks instead of list_chats/list_messages: when nothing
-        is new it returns only {"count": 0, "checked_until": ...}.
+    def get_new_messages(
+        since: str,
+        chat_jid: str | None = None,
+        category: str | None = None,
+        limit: int = 30,
+    ) -> dict:
+        """Cheap check for new messages since a moment in time: all chats, or one chat.
+
+        Use this for periodic checks instead of list_chats/list_messages. When nothing is
+        new it returns only {"count": 0, "checked_until": ...}. Chats on the ignore list
+        are skipped (spam is never read, which saves tokens); each chat carries its
+        category. If a chat looks like spam or has no category yet, you may propose
+        ignore_chat or set_chat_category to the owner.
 
         Args:
-            chat_jid: Chat JID, e.g. "12025551234@s.whatsapp.net".
-            since: ISO-8601 time; only messages strictly after it are returned.
+            since: ISO-8601 time; only messages strictly after it count.
                 Pass the "checked_until" value from the previous call.
-            limit: Max messages to return, oldest first (default 30, max 100).
+            chat_jid: One chat only (its messages are returned even if it is ignored).
+                Omit for a digest of all chats.
+            category: Digest only of chats in this category (case-insensitive).
+            limit: One chat: max messages, oldest first (default 30, max 100).
+                Digest: max chats (default 30, max 50), each with its newest messages.
 
         Returns:
-            {"count": n, "checked_until": <time of the newest returned message, or since>,
-             "has_more": bool, "messages": [{"id", "time", "from_me", "sender", "text", "media_type"}]}
+            One chat: {"count", "checked_until", "has_more", "messages": [...]}.
+            Digest: {"count": new messages in total, "checked_until", "chats": [{"jid",
+            "name", "category", "is_group", "new_count", "has_more", "messages"}],
+            "more_chats": chats with news that did not fit}. In a digest each chat shows
+            at most its 10 newest messages; read older ones with list_messages(after=since).
         """
         try:
             t = datetime.fromisoformat(since.strip().replace("Z", "+00:00"))
@@ -71,27 +132,49 @@ def _add_get_new_messages(server) -> None:
             raise ValueError(f"since must be ISO-8601, got {since!r}") from None
         # В базе время хранится в поясе сервера: сравниваем в нём же.
         t = t.astimezone()  # без пояса — считается временем сервера
-        limit = max(1, min(int(limit), 100))
-        rows = list_messages(after=t.isoformat(sep=" "), chat_jid=chat_jid, limit=limit + 1,
-                             include_context=False, sort_by="oldest")
-        has_more = len(rows) > limit
-        rows = rows[:limit]
-        messages = [
-            {
-                "id": m.get("id"),
-                "time": m.get("timestamp"),
-                "from_me": bool(m.get("is_from_me")),
-                "sender": m.get("sender_display"),
-                "text": (m.get("content") or "")[:2000],
-                "media_type": m.get("media_type"),
+        after = t.isoformat(sep=" ")
+
+        if chat_jid:
+            limit = max(1, min(int(limit), 100))
+            rows = list_messages(after=after, chat_jid=chat_jid, limit=limit + 1,
+                                 include_context=False, sort_by="oldest")
+            has_more = len(rows) > limit
+            messages = [_short(m, 2000) for m in rows[:limit]]
+            return {
+                "count": len(messages),
+                "checked_until": messages[-1]["time"] if messages else t.isoformat(),
+                "has_more": has_more,
+                "messages": messages,
             }
-            for m in rows
-        ]
+
+        limit = max(1, min(int(limit), 50))
+        data = chat_meta.load()
+        cats = meta.category_of(data)
+        news = meta.new_counts(after, meta.ignored_set(data))
+        if category:
+            want = category.strip().casefold()
+            news = [n for n in news if (cats.get(n[0]) or "").casefold() == want]
+        if not news:
+            return {"count": 0, "checked_until": t.isoformat()}
+        chats = []
+        for jid, count, _last in news[:limit]:
+            rows = list_messages(after=after, chat_jid=jid, limit=10, include_context=False,
+                                 sort_by="newest")
+            chats.append({
+                "jid": jid,
+                "name": meta.chat_name(jid),
+                "category": cats.get(jid),
+                "is_group": jid.endswith("@g.us"),
+                "new_count": count,
+                "has_more": count > len(rows),
+                "messages": [_short(m, 500) for m in reversed(rows)],
+            })
         return {
-            "count": len(messages),
-            "checked_until": messages[-1]["time"] if messages else t.isoformat(),
-            "has_more": has_more,
-            "messages": messages,
+            "count": sum(n[1] for n in news),
+            # самое свежее из всех учтённых сообщений, включая не попавшие в выдачу
+            "checked_until": max(n[2] for n in news),
+            "chats": chats,
+            "more_chats": max(0, len(news) - limit),
         }
 
     server.add_tool(get_new_messages, name="get_new_messages")
@@ -139,9 +222,9 @@ def _add_update_tools(server) -> None:
 
 
 async def _serve_with_oauth(self) -> None:
-    _add_get_new_messages(self)
+    meta = _chat_meta(self)
+    _add_get_new_messages(self, meta)
     _add_update_tools(self)
-    allowlist_tools.register(self)
     self.settings.auth = auth_settings
     self._auth_server_provider = provider
     self._token_verifier = ProviderTokenVerifier(provider)

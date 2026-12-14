@@ -10,7 +10,7 @@
 | `.bin/uv`, `.python/`, `.go/`, `.cache/` | свои uv, Python, модули и кэш Go — системные не трогаются |
 | `deploy/` | файлы из этой папки (владелец root: их запускает root-служба обновления) |
 | `.env` | настройки, см. `env.example` |
-| `allowlist-added.json` | номера, добавленные в белый список через MCP |
+| `chat-meta.json` | список игнора и категории чатов (пример — `chat-meta.example.json`) |
 | `auth/` | OAuth: клиенты, хэши токенов, scrypt-хэш пароля |
 | `assistant/`, `update/`, `imports/`, `backups/` | автоответчик, журнал обновлений, экспорты чатов, бэкапы базы |
 
@@ -18,12 +18,16 @@
 
 - `serve_remote.py` — запускает `whatsapp-mcp-server/main.py` без изменений по
   HTTP и ставит перед `/mcp` OAuth. Добавляет инструменты `get_new_messages`
-  (дешёвая проверка новых сообщений), `check_for_updates`, `apply_update`,
-  `update_status`.
-- `allowlist_tools.py` — инструменты `list_allowed_chats`, `request_allowlist_add` →
-  `confirm_allowlist_add` (код подтверждения на 10 минут), `remove_from_allowlist`.
-  Номера из `.env` неизменяемы, добавленные хранятся в `/opt/whatsapp-mcp/allowlist-added.json`
-  и действуют сразу, без перезапуска.
+  (новые сообщения одного чата или сводка по всем чатам, кроме игнорируемых),
+  `check_for_updates`, `apply_update`, `update_status`; в `list_chats` добавляет
+  поле `category` и скрывает игнорируемые чаты.
+- `chat_meta.py` — список игнора и категории чатов: `ignore_chat`, `unignore_chat`,
+  `list_ignored_chats`, `set_chat_category`, `clear_chat_category`,
+  `list_categories`, `list_unsorted_chats` (неразобранные чаты с подсказками).
+  Claude сам предлагает, что считать спамом и какую категорию дать, а записывает
+  после согласия владельца. Игнор ничего не удаляет из WhatsApp: чат просто не
+  попадает в выдачу и не тратит токены. Хранится в `/opt/whatsapp-mcp/chat-meta.json`,
+  `suggested_categories` там же — свои названия категорий.
 - `oauth_provider.py` — сервер авторизации. Регистрация клиентов разрешена только
   с redirect_uri claude.ai/claude.com, вход по паролю, блокировка после 5 ошибок.
   `oauth_provider.py set-password | revoke-all | status`.
