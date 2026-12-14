@@ -40,6 +40,19 @@
   показать получателя и точный текст, дождаться явного «да» в разговоре с владельцем
   (в фоновых проверках — только черновик). Это правило для Claude; сам сервер
   одобрение не проверяет.
+- `documents.py` — файлы для клиента без доступа к диску сервера:
+  `read_document` (текст PDF, Word, Excel, PowerPoint, OpenDocument, RTF, TXT/CSV/JSON,
+  список файлов ZIP; длинные файлы — частями через `offset`), `view_document_page`
+  (страница документа или фото картинкой — для сканов, чертежей, печатей).
+  Видео не читается, голосовые — через `transcribe_audio`, ключи и сертификаты
+  (`.p12`, `.pem`…) не показываются и не пересылаются. Отправка: мост берёт файлы
+  только из `WHATSAPP_MEDIA_ROOTS` (outbox), поэтому файл сначала кладётся туда —
+  `create_document` (docx/pdf/odt/rtf из Markdown, xlsx/ods/xls из CSV, txt/csv/json
+  как есть), `attach_received_file` (переслать полученный файл) или `upload_file`
+  (base64, до 16 МБ) — и потом идёт в `send_file`; другой путь `send_file` отклоняет.
+  Файлы в outbox живут 7 дней, кэш конвертаций — 14 дней в `/opt/whatsapp-mcp/cache`.
+  Нужны `poppler-utils` и LibreOffice (`libreoffice-writer`, `-calc`, `-impress`),
+  новых Python-зависимостей нет.
 - `oauth_provider.py` — сервер авторизации. Регистрация клиентов разрешена только
   с redirect_uri claude.ai/claude.com, вход по паролю, блокировка после 5 ошибок.
   `oauth_provider.py set-password | revoke-all | status`.
@@ -64,7 +77,9 @@ sudo -u whatsapp -H git -C /opt/whatsapp-mcp/app remote add upstream https://git
 ```
 
 Положите standalone-бинарник uv в `/opt/whatsapp-mcp/.bin/uv` (uv из snap не
-работает с домашней папкой вне `/home`) и поставьте `golang-1.26-go`, затем:
+работает с домашней папкой вне `/home`) и поставьте `golang-1.26-go`, а для
+документов — `poppler-utils libreoffice-writer libreoffice-calc libreoffice-impress
+fonts-dejavu`. Затем:
 
 ```bash
 cd /opt/whatsapp-mcp/app/whatsapp-mcp-server && sudo -u whatsapp -H env UV_PYTHON_INSTALL_DIR=/opt/whatsapp-mcp/.python UV_CACHE_DIR=/opt/whatsapp-mcp/.cache/uv /opt/whatsapp-mcp/.bin/uv sync --frozen --no-dev --managed-python --python 3.12
